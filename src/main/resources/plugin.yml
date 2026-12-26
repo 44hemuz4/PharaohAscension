@@ -1,6 +1,0 @@
-name: PharaohAscension
-version: 1.0.0
-main: com.earth24k.pharaoh.PharaohPlugin
-api-version: '1.21'
-description: Еженедельный ивент «Восхождение Фараона» у пирамид Гизы
-author: Earth24k
