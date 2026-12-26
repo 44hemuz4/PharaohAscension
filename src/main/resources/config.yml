@@ -1,0 +1,31 @@
+# ============ Восхождение Фараона ============
+
+# Мир и центр арены ивента
+world: world
+zone-x: 0
+zone-y: 64
+zone-z: 0
+
+# День недели и час старта по Москве (Europe/Moscow)
+# Дни: MONDAY, TUESDAY, WEDNESDAY, THURSDAY, FRIDAY, SATURDAY, SUNDAY
+start-day: MONDAY
+start-hour: 20
+
+# Утешительный шанс выпадения одного случайного предмета экипировки с моба (в процентах)
+consolation-chance: 5
+
+# Скример после каждой из первых 5 волн
+jumpscare-enabled: true
+
+# Длительность волны в секундах (не успели зачистить — ивент провален)
+wave-time-seconds: 600
+
+# Пауза между волнами в секундах
+wave-rest-seconds: 20
+
+# Шанс золотой вещи Фараона в сундуках волн (в процентах)
+wave-chest-pharaoh-chance: 1
+
+# Шансы в финальном сундуке (в процентах)
+final-servant-chance: 75
+final-pharaoh-chance: 30
