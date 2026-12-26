@@ -1,0 +1,6 @@
+name: PharaohAscension
+version: 2.0
+main: com.earth24k.pharaoh.PharaohPlugin
+api-version: '26.3'
+author: Earth24k
+description: Еженедельный ивент "Восхождение Фараона" у пирамид Гизы — 6 волн кадавров, босс и легендарные сеты.
