@@ -64,3 +64,13 @@
 
 ### Установка
 Положите jar в папку plugins и перезапустите сервер.
+
+## Версии
+
+| Версия | Скачать                      | Ядро сервера                | Версии Minecraft | Java    |
+|--------|------------------------------|-----------------------------|------------------|---------|
+| 1.1.0  | [скачать jar](https://github.com/44hemuz4/PharaohAscension/releases/tag/v1.1.0) | Paper 26.3.build.273-stable | 26.3             | Java 25 |
+| 1.0.0  | [скачать jar](https://github.com/44hemuz4/PharaohAscension/releases/tag/v1.0.0) | Paper (API 1.21.9)          | 1.21.x           | Java 21 |
+
+Все релизы: [Releases](https://github.com/44hemuz4/PharaohAscension/releases)
+
