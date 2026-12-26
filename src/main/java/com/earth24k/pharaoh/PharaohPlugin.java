@@ -276,7 +276,7 @@ public class PharaohPlugin extends JavaPlugin implements Listener {
         boss = bs;
         waveMobs.add(bs);
 
-        bossBar = Bukkit.createBossBar(ChatColor.GOLD + "Фараон", BarColor.GOLD, BarStyle.SEGMENTED_10);
+        bossBar = Bukkit.createBossBar(ChatColor.YELLOW + "Фараон", BarColor.YELLOW, BarStyle.SEGMENTED_10);
         for (Player p : playersInZone()) {
             bossBar.addPlayer(p);
         }
@@ -431,7 +431,7 @@ public class PharaohPlugin extends JavaPlugin implements Listener {
             zoneWorld.spawnParticle(Particle.LARGE_SMOKE, loc.clone().add(0, 1.5, 0), 40, 1.0, 1.0, 1.0, 0.01);
             zoneWorld.spawnParticle(Particle.SOUL_FIRE_FLAME, loc.clone().add(0, 1.5, 0), 20, 0.8, 0.8, 0.8, 0.02);
             if (s == Sound.ENTITY_ELDER_GUARDIAN_CURSE) {
-                zoneWorld.spawnParticle(Particle.MOB_APPEARANCE, loc.clone().add(0, 1, 0), 1, 0, 0, 0, 0);
+                zoneWorld.spawnParticle(Particle.ELDER_GUARDIAN, loc.clone().add(0, 1, 0), 1, 0, 0, 0, 0);
             }
         }
         if (!targets.isEmpty()) {
