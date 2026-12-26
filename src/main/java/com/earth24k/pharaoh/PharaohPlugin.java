@@ -1,752 +1,579 @@
 package com.earth24k.pharaoh;
 
-import org.bukkit.Bukkit;
-import org.bukkit.ChatColor;
-import org.bukkit.Location;
-import org.bukkit.Material;
-import org.bukkit.NamespacedKey;
-import org.bukkit.Particle;
-import org.bukkit.Sound;
-import org.bukkit.World;
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.format.NamedTextColor;
+import net.kyori.adventure.text.format.TextDecoration;
+import org.bukkit.*;
 import org.bukkit.attribute.Attribute;
+import org.bukkit.block.Chest;
 import org.bukkit.boss.BarColor;
 import org.bukkit.boss.BarStyle;
 import org.bukkit.boss.BossBar;
-import org.bukkit.command.Command;
-import org.bukkit.command.CommandSender;
 import org.bukkit.enchantments.Enchantment;
-import org.bukkit.entity.AreaEffectCloud;
-import org.bukkit.entity.EntityType;
-import org.bukkit.entity.Evoker;
-import org.bukkit.entity.Husk;
-import org.bukkit.entity.LivingEntity;
-import org.bukkit.entity.Player;
+import org.bukkit.entity.*;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
+import org.bukkit.event.entity.EntityDamageEvent;
 import org.bukkit.event.entity.EntityDeathEvent;
-import org.bukkit.event.entity.PlayerDeathEvent;
+import org.bukkit.inventory.EntityEquipment;
 import org.bukkit.inventory.ItemStack;
-import org.bukkit.inventory.meta.ArmorMeta;
 import org.bukkit.inventory.meta.ItemMeta;
 import org.bukkit.inventory.meta.PotionMeta;
 import org.bukkit.inventory.meta.trim.ArmorTrim;
 import org.bukkit.inventory.meta.trim.TrimMaterial;
 import org.bukkit.inventory.meta.trim.TrimPattern;
+import org.bukkit.metadata.FixedMetadataValue;
 import org.bukkit.persistence.PersistentDataType;
-import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.potion.PotionEffect;
 import org.bukkit.potion.PotionEffectType;
 import org.bukkit.potion.PotionType;
+import org.bukkit.scheduler.BukkitRunnable;
 import org.bukkit.scheduler.BukkitTask;
 
-import java.time.ZoneId;
-import java.time.ZonedDateTime;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Random;
+import java.time.*;
+import java.util.*;
 
 public final class PharaohPlugin extends JavaPlugin implements Listener {
 
-    private final Random random = new Random();
-    private NamespacedKey mobKey;
-    private NamespacedKey bossKey;
+    private static final String META_MOB = "pharaoh_event";
+    private static final String META_BOSS = "pharaoh_boss";
 
-    private int x1, z1, x2, z2;
+    private final Random random = new Random();
+    private final ZoneId MSK = ZoneId.of("Europe/Moscow");
 
     private boolean eventActive = false;
-    private boolean waveActive = false;
     private int currentWave = 0;
-    private final List<LivingEntity> aliveMobs = new ArrayList<>();
+    private long eventStartMillis;
+    private final List<LivingEntity> waveMobs = new ArrayList<>();
     private BossBar bossBar;
-    private boolean bossAlive = false;
-    private LivingEntity boss;
-    private BukkitTask masterTask;
-    private BukkitTask tickTask;
-    private BukkitTask cloudTask;
-    private BukkitTask reinforceTask;
+    private BukkitTask waveChecker, cloudTask, reinforcementTask, beamTask;
+
+    private NamespacedKey totemHelmetKey;
 
     @Override
     public void onEnable() {
         saveDefaultConfig();
-        mobKey = new NamespacedKey(this, "pharaoh_mob");
-        bossKey = new NamespacedKey(this, "pharaoh_boss");
-
-        x1 = getConfig().getInt("zone.x1");
-        z1 = getConfig().getInt("zone.z1");
-        x2 = getConfig().getInt("zone.x2");
-        z2 = getConfig().getInt("zone.z2");
-
+        totemHelmetKey = new NamespacedKey(this, "pharaoh_totem_helmet");
         getServer().getPluginManager().registerEvents(this, this);
-        if (getCommand("pharaoh") != null) {
-            getCommand("pharaoh").setExecutor(this);
-        }
 
-        masterTask = getServer().getScheduler().runTaskTimer(this, this::checkStart, 200L, 600L);
-
-        int day = getConfig().getInt("event.day-of-week", -1);
-        if (day < 1) {
-            day = 1 + random.nextInt(7);
-            getConfig().set("event.day-of-week", day);
+        // День недели события выбирается один раз случайно и запоминается в конфиге
+        if (getConfig().getInt("event-day", -1) < 1) {
+            getConfig().set("event-day", random.nextInt(7) + 1); // 1 = понедельник ... 7 = воскресенье
             saveConfig();
         }
-        getLogger().info("Pharaoh Ascension включён. Ивент выпал на: " + dayName(day) + ", старт в 20:00 МСК.");
+        Bukkit.getScheduler().runTaskTimer(this, this::tickSchedule, 200L, 600L);
+        getLogger().info("PharaohAscension включен. Зона: " + zoneWorld().getName());
     }
 
     @Override
     public void onDisable() {
-        if (masterTask != null) masterTask.cancel();
-        if (tickTask != null) tickTask.cancel();
-        if (cloudTask != null) cloudTask.cancel();
-        if (reinforceTask != null) reinforceTask.cancel();
-        despawnAll();
-        if (bossBar != null) bossBar.removeAll();
+        stopTasks();
     }
 
-    private String dayName(int day) {
-        switch (day) {
-            case 1: return "Понедельник";
-            case 2: return "Вторник";
-            case 3: return "Среда";
-            case 4: return "Четверг";
-            case 5: return "Пятница";
-            case 6: return "Суббота";
-            default: return "Воскресенье";
-        }
-    }
+    // ==================== РАСПИСАНИЕ ====================
 
-    // ---------------------------------------------------------------------
-    // Расписание: раз в неделю, 20:00 МСК, случайный день
-    // ---------------------------------------------------------------------
-
-    private void checkStart() {
+    private void tickSchedule() {
         if (eventActive) return;
-        ZonedDateTime now = ZonedDateTime.now(ZoneId.of("Europe/Moscow"));
-        int day = getConfig().getInt("event.day-of-week", -1);
-        if (day < 1 || day > 7) return;
-        if (now.getDayOfWeek().getValue() != day) return;
-        if (now.getHour() != 20 || now.getMinute() != 0) return;
+        ZonedDateTime now = ZonedDateTime.now(MSK);
+        if (now.getDayOfWeek().getValue() != getConfig().getInt("event-day", 1)) return;
+        if (now.getHour() != 20 || now.getMinute() > 1) return; // старт строго в 20:00 МСК
+        long weekKey = now.toLocalDate().toEpochDay() / 7;
+        if (getConfig().getLong("last-fired-week", -1L) == weekKey) return;
+        getConfig().set("last-fired-week", weekKey);
+        saveConfig();
         startEvent();
     }
 
-    private void startEvent() {
-        eventActive = true;
-        waveActive = false;
-        currentWave = 0;
-        getServer().broadcastMessage(ChatColor.GOLD + "Ивент «Восхождение Фараона» начинается! Фараон пробуждается у пирамид Гизы!");
-        tickTask = getServer().getScheduler().runTaskTimer(this, this::tick, 20L, 20L);
-        runWave(1);
+    // ==================== ЗОНА ====================
 
-        // Волны стартуют строго каждые 10 минут от начала ивента.
-        // Если предыдущая волна к этому моменту не зачищена — ивент отменяется.
-        for (int w = 2; w <= 6; w++) {
-            final int wave = w;
-            getServer().getScheduler().runTaskLater(this, () -> runWave(wave), (long) (w - 1) * 12000L);
-        }
+    private World zoneWorld() { return Bukkit.getWorld(getConfig().getString("world", "world")); }
+    private int minX() { return getConfig().getInt("zone.min-x", 2080); }
+    private int minZ() { return getConfig().getInt("zone.min-z", -1560); }
+    private int maxX() { return getConfig().getInt("zone.max-x", 2140); }
+    private int maxZ() { return getConfig().getInt("zone.max-z", -1500); }
+
+    private boolean inZone(Location l) {
+        return l.getWorld().equals(zoneWorld())
+                && l.getBlockX() >= minX() && l.getBlockX() <= maxX()
+                && l.getBlockZ() >= minZ() && l.getBlockZ() <= maxZ();
     }
 
-    private void runWave(int wave) {
-        if (!eventActive) return;
-        if (!aliveMobs.isEmpty()) {
-            announceZone(ChatColor.DARK_RED + "Фараон не пробудится..");
-            for (Player p : zonePlayers()) {
-                p.getWorld().strikeLightning(p.getLocation());
-            }
-            endEvent(false);
-            return;
-        }
-
-        currentWave = wave;
-        waveActive = true;
-
-        switch (wave) {
-            case 1:
-                announceZone(ChatColor.RED + "Вы вторглись во владения Фараона!");
-                spawnHusks(4, 1);
-                break;
-            case 2:
-                announceZone(ChatColor.RED + "Покайтесь за свои грехи!");
-                spawnHusks(8, 2);
-                break;
-            case 3:
-                announceZone(ChatColor.RED + "Вы еще живы!?");
-                spawnHusks(12, 3);
-                break;
-            case 4:
-                announceZone(ChatColor.RED + "Не смейте тревожить господина!");
-                spawnHusks(24, 4);
-                break;
-            case 5:
-                announceZone(ChatColor.RED + "Очнулись слуги Фараона...");
-                spawnWave5();
-                break;
-            case 6:
-                announceZone(ChatColor.RED + "Вы разозлили Фараона Египта...");
-                spawnBoss();
-                break;
-            default:
-                endEvent(false);
-        }
-    }
-
-    private void waveCompleted(int wave) {
-        waveActive = false;
-        aliveMobs.clear();
-
-        String msg;
-        switch (wave) {
-            case 1: msg = "Первая волна пройдена..."; break;
-            case 2: msg = "Вторая волна пройдена..."; break;
-            case 3: msg = "Третья волна пройдена..."; break;
-            case 4: msg = "Четвертая волна пройдена..."; break;
-            case 5: msg = "Пятая волна пройдена..."; break;
-            default: msg = "Волна пройдена...";
-        }
-        announceZone(ChatColor.GREEN + msg);
-
-        if (wave <= 5) {
-            Location chestLoc = randomZoneLocation();
-            dropChest(chestLoc, waveLoot(wave));
-            startBeam(chestLoc, false);
-            if (getConfig().getBoolean("jumpscare-enabled", true)) {
-                jumpscare();
-            }
-        }
-    }
-
-    private void endEvent(boolean victory) {
-        eventActive = false;
-        waveActive = false;
-        currentWave = 0;
-        if (tickTask != null) { tickTask.cancel(); tickTask = null; }
-        if (cloudTask != null) { cloudTask.cancel(); cloudTask = null; }
-        if (reinforceTask != null) { reinforceTask.cancel(); reinforceTask = null; }
-        if (bossBar != null) { bossBar.removeAll(); bossBar = null; }
-        bossAlive = false;
-        boss = null;
-        despawnAll();
-    }
-
-    private void despawnAll() {
-        for (LivingEntity e : new ArrayList<>(aliveMobs)) {
-            if (e.isValid()) e.remove();
-        }
-        aliveMobs.clear();
-    }
-
-    private void tick() {
-        if (!eventActive || !waveActive) return;
-
-        if (!bossAlive) {
-            aliveMobs.removeIf(e -> !e.isValid() || e.isDead());
-            if (aliveMobs.isEmpty()) {
-                waveCompleted(currentWave);
-            }
-        }
-
-        if (bossAlive && boss != null && boss.isValid() && bossBar != null) {
-            if (boss.getAttribute(Attribute.MAX_HEALTH) != null) {
-                double max = boss.getAttribute(Attribute.MAX_HEALTH).getValue();
-                double now = boss.getHealth();
-                bossBar.setProgress(Math.max(0.0, Math.min(1.0, now / max)));
-            }
-        }
-    }
-
-    // ---------------------------------------------------------------------
-    // Спавн мобов
-    // ---------------------------------------------------------------------
-
-    private void spawnHusks(int count, int tier) {
-        World world = getWorld();
-        for (int i = 0; i < count; i++) {
-            Location loc = pickSpawnLocation();
-            Husk husk = (Husk) world.spawnEntity(loc, EntityType.HUSK);
-            tag(husk, false);
-            aliveMobs.add(husk);
-            equipHusk(husk, tier);
-        }
-    }
-
-    private void equipHusk(Husk husk, int tier) {
-        var eq = husk.getEquipment();
-        eq.setHelmetChance(0f);
-        eq.setChestplateChance(0f);
-        eq.setLeggingsChance(0f);
-        eq.setBootsChance(0f);
-        eq.setItemInMainHandDropChance(0f);
-        eq.setItemInOffHandDropChance(0f);
-
-        if (tier == 1) {
-            eq.setHelmet(plain(Material.COPPER_HELMET));
-            eq.setChestplate(plain(Material.COPPER_CHESTPLATE));
-            eq.setLeggings(plain(Material.COPPER_LEGGINGS));
-            eq.setBoots(plain(Material.COPPER_BOOTS));
-            eq.setItemInMainHand(plain(random.nextBoolean() ? Material.COPPER_AXE : Material.COPPER_SWORD));
-        } else if (tier == 2) {
-            eq.setHelmet(ench(Material.GOLDEN_HELMET, Enchantment.PROTECTION, 2, Enchantment.UNBREAKING, 2));
-            eq.setChestplate(ench(Material.COPPER_CHESTPLATE, Enchantment.PROTECTION, 3, Enchantment.UNBREAKING, 3));
-            eq.setLeggings(ench(Material.COPPER_LEGGINGS, Enchantment.PROTECTION, 3, Enchantment.UNBREAKING, 3));
-            eq.setBoots(ench(Material.COPPER_BOOTS, Enchantment.PROTECTION, 3, Enchantment.UNBREAKING, 3));
-            eq.setItemInMainHand(ench(random.nextBoolean() ? Material.COPPER_AXE : Material.COPPER_SWORD, Enchantment.SHARPNESS, 2));
-        } else if (tier == 3) {
-            eq.setHelmet(ench(Material.GOLDEN_HELMET, Enchantment.PROTECTION, 3, Enchantment.UNBREAKING, 3));
-            eq.setChestplate(ench(Material.GOLDEN_CHESTPLATE, Enchantment.PROTECTION, 3, Enchantment.UNBREAKING, 3, Enchantment.THORNS, 2));
-            eq.setLeggings(ench(Material.GOLDEN_LEGGINGS, Enchantment.PROTECTION, 3, Enchantment.UNBREAKING, 3, Enchantment.THORNS, 2));
-            eq.setBoots(ench(Material.GOLDEN_BOOTS, Enchantment.PROTECTION, 3, Enchantment.UNBREAKING, 3));
-            eq.setItemInMainHand(ench(random.nextBoolean() ? Material.COPPER_AXE : Material.COPPER_SWORD, Enchantment.SHARPNESS, 3, Enchantment.UNBREAKING, 3));
-        } else if (tier == 4) {
-            eq.setHelmet(ench(Material.GOLDEN_HELMET, Enchantment.PROTECTION, 4, Enchantment.UNBREAKING, 3));
-            eq.setChestplate(ench(Material.GOLDEN_CHESTPLATE, Enchantment.PROTECTION, 4, Enchantment.UNBREAKING, 3, Enchantment.THORNS, 3));
-            eq.setLeggings(ench(Material.GOLDEN_LEGGINGS, Enchantment.PROTECTION, 4, Enchantment.UNBREAKING, 3, Enchantment.THORNS, 3));
-            eq.setBoots(ench(Material.GOLDEN_BOOTS, Enchantment.PROTECTION, 4, Enchantment.UNBREAKING, 3, Enchantment.FEATHER_FALLING, 4));
-            eq.setItemInMainHand(ench(random.nextBoolean() ? Material.GOLDEN_AXE : Material.GOLDEN_SWORD, Enchantment.SHARPNESS, 4, Enchantment.UNBREAKING, 3, Enchantment.FIRE_ASPECT, 2));
-        } else {
-            eq.setHelmet(ench(Material.GOLDEN_HELMET, Enchantment.PROTECTION, 4, Enchantment.UNBREAKING, 3, Enchantment.THORNS, 3));
-            eq.setChestplate(ench(Material.GOLDEN_CHESTPLATE, Enchantment.PROTECTION, 4, Enchantment.UNBREAKING, 3, Enchantment.THORNS, 3));
-            eq.setLeggings(ench(Material.GOLDEN_LEGGINGS, Enchantment.PROTECTION, 4, Enchantment.UNBREAKING, 3, Enchantment.THORNS, 3));
-            eq.setBoots(ench(Material.GOLDEN_BOOTS, Enchantment.PROTECTION, 4, Enchantment.UNBREAKING, 3, Enchantment.FEATHER_FALLING, 4));
-            eq.setItemInMainHand(ench(Material.GOLDEN_AXE, Enchantment.SHARPNESS, 5, Enchantment.UNBREAKING, 3));
-            eq.setItemInOffHand(ench(Material.SHIELD, Enchantment.UNBREAKING, 3));
-            if (husk.getAttribute(Attribute.SCALE) != null) {
-                husk.getAttribute(Attribute.SCALE).setBaseValue(2.0);
-            }
-            husk.setCustomName("Слуга Фараона");
-            husk.setCustomNameVisible(true);
-        }
-    }
-
-    private void spawnWave5() {
-        spawnHusks(4, 5);
-        World world = getWorld();
-        Location loc = pickSpawnLocation();
-        Evoker evoker = (Evoker) world.spawnEntity(loc, EntityType.EVOKER);
-        tag(evoker, false);
-        aliveMobs.add(evoker);
-        evoker.setCustomName("Жрец Фараона");
-        evoker.setCustomNameVisible(true);
-    }
-
-    private void spawnBoss() {
-        World world = getWorld();
-        Location loc = pickSpawnLocation();
-        Husk husk = (Husk) world.spawnEntity(loc, EntityType.HUSK);
-        tag(husk, true);
-
-        if (husk.getAttribute(Attribute.SCALE) != null) {
-            husk.getAttribute(Attribute.SCALE).setBaseValue(3.0);
-        }
-        if (husk.getAttribute(Attribute.MAX_HEALTH) != null) {
-            husk.getAttribute(Attribute.MAX_HEALTH).setBaseValue(300.0);
-        }
-        husk.setHealth(300.0);
-        husk.setCustomName(ChatColor.GOLD + "Фараон Египта");
-        husk.setCustomNameVisible(true);
-        husk.setRemoveWhenFarAway(false);
-        husk.setPersistent(true);
-
-        var eq = husk.getEquipment();
-        eq.setHelmetChance(0f);
-        eq.setChestplateChance(0f);
-        eq.setLeggingsChance(0f);
-        eq.setBootsChance(0f);
-        eq.setItemInMainHandDropChance(0f);
-        eq.setItemInOffHandDropChance(0f);
-        eq.setHelmet(ench(Material.GOLDEN_HELMET, Enchantment.PROTECTION, 4, Enchantment.UNBREAKING, 3, Enchantment.THORNS, 3, Enchantment.RESPIRATION, 3));
-        eq.setChestplate(ench(Material.GOLDEN_CHESTPLATE, Enchantment.PROTECTION, 4, Enchantment.UNBREAKING, 3, Enchantment.THORNS, 3));
-        eq.setLeggings(ench(Material.GOLDEN_LEGGINGS, Enchantment.PROTECTION, 4, Enchantment.UNBREAKING, 3, Enchantment.THORNS, 3));
-        eq.setBoots(ench(Material.GOLDEN_BOOTS, Enchantment.PROTECTION, 4, Enchantment.UNBREAKING, 3, Enchantment.FEATHER_FALLING, 4));
-        eq.setItemInMainHand(ench(Material.GOLDEN_HOE, Enchantment.SHARPNESS, 7, Enchantment.UNBREAKING, 3, Enchantment.KNOCKBACK, 2));
-        eq.setItemInOffHand(new ItemStack(Material.TOTEM_OF_UNDYING));
-
-        boss = husk;
-        bossAlive = true;
-        bossBar = Bukkit.createBossBar(ChatColor.GOLD + "Фараон Египта", BarColor.RED, BarStyle.SOLID);
-        for (Player p : zonePlayers()) {
-            bossBar.addPlayer(p);
-        }
-
-        cloudTask = getServer().getScheduler().runTaskTimer(this, () -> {
-            if (!bossAlive) return;
-            for (Player p : zonePlayers()) {
-                spawnBadCloud(p.getLocation());
-            }
-        }, 200L, 200L);
-
-        reinforceTask = getServer().getScheduler().runTaskTimer(this, () -> {
-            if (!bossAlive) return;
-            for (int i = 0; i < 4; i++) {
-                Location l = pickSpawnLocation();
-                Husk h = (Husk) getWorld().spawnEntity(l, EntityType.HUSK);
-                tag(h, false);
-                aliveMobs.add(h);
-                equipHusk(h, 5);
-            }
-        }, 600L, 600L);
-    }
-
-    private void spawnBadCloud(Location loc) {
-        World world = getWorld();
-        AreaEffectCloud cloud = (AreaEffectCloud) world.spawn(loc, AreaEffectCloud.class);
-        cloud.setBasePotionType(PotionType.POISON);
-        cloud.setRadius(3.0f);
-        cloud.setDuration(120);
-        cloud.setWaitTime(0);
-        cloud.setRadiusPerTick(-0.005f);
-        int roll = random.nextInt(4);
-        if (roll == 1) {
-            cloud.addCustomEffect(new PotionEffect(PotionEffectType.WEAKNESS, 200, 1), true);
-        } else if (roll == 2) {
-            cloud.addCustomEffect(new PotionEffect(PotionEffectType.WITHER, 100, 1), true);
-        } else if (roll == 3) {
-            cloud.addCustomEffect(new PotionEffect(PotionEffectType.HUNGER, 200, 1), true);
-        }
-    }
-
-    // ---------------------------------------------------------------------
-    // Лут
-    // ---------------------------------------------------------------------
-
-    private List<ItemStack> waveLoot(int wave) {
-        List<ItemStack> loot = new ArrayList<>();
-        if (wave <= 2) {
-            loot.add(new ItemStack(Material.BREAD, rnd(10, 64)));
-            loot.add(splashPotion(PotionType.STRONG_HEALING, rnd(1, 6)));
-            loot.add(splashPotion(PotionType.STRONG_HARMING, rnd(1, 4)));
-            if (random.nextInt(100) < 1) loot.add(pharaohPiece());
-        } else if (wave == 3) {
-            loot.add(new ItemStack(Material.BREAD, rnd(10, 64)));
-            loot.add(splashPotion(PotionType.STRONG_HEALING, rnd(1, 24)));
-            loot.add(splashPotion(PotionType.STRONG_HARMING, rnd(4, 12)));
-            int apples = rnd(4, 24);
-            for (int i = 0; i < apples; i++) loot.add(new ItemStack(Material.ENCHANTED_GOLDEN_APPLE));
-            if (random.nextInt(100) < 1) loot.add(pharaohPiece());
-        } else if (wave == 4) {
-            loot.add(splashPotion(PotionType.STRONG_HEALING, rnd(1, 24)));
-            loot.add(splashPotion(PotionType.STRONG_HARMING, rnd(4, 12)));
-            int apples = rnd(8, 48);
-            for (int i = 0; i < apples; i++) loot.add(new ItemStack(Material.ENCHANTED_GOLDEN_APPLE));
-            loot.add(new ItemStack(Material.DIAMOND, rnd(12, 64)));
-            if (random.nextInt(100) < 1) loot.add(pharaohPiece());
-        } else if (wave == 5) {
-            int apples = rnd(12, 64);
-            for (int i = 0; i < apples; i++) loot.add(new ItemStack(Material.ENCHANTED_GOLDEN_APPLE));
-            loot.add(new ItemStack(Material.DIAMOND, rnd(12, 64)));
-            int totems = rnd(1, 3);
-            for (int i = 0; i < totems; i++) loot.add(new ItemStack(Material.TOTEM_OF_UNDYING));
-            loot.add(new ItemStack(Material.GOLD_BLOCK, rnd(4, 8)));
-            if (random.nextInt(100) < 1) loot.add(pharaohPiece());
-        }
-        return loot;
-    }
-
-    private List<ItemStack> bossLoot() {
-        List<ItemStack> loot = new ArrayList<>();
-        loot.add(new ItemStack(Material.DIAMOND, rnd(24, 64)));
-        int totems = rnd(2, 4);
-        for (int i = 0; i < totems; i++) loot.add(new ItemStack(Material.TOTEM_OF_UNDYING));
-        loot.add(new ItemStack(Material.GOLD_BLOCK, rnd(12, 26)));
-        loot.add(new ItemStack(Material.DIAMOND_BLOCK, rnd(1, 3)));
-
-        if (random.nextInt(100) < 75) {
-            int pieces = rnd(1, 4);
-            for (int i = 0; i < pieces; i++) loot.add(servantPiece());
-        }
-        if (random.nextInt(100) < 30) {
-            loot.add(pharaohPiece());
-        }
-        return loot;
-    }
-
-    private ItemStack splashPotion(PotionType type, int amount) {
-        ItemStack item = new ItemStack(Material.SPLASH_POTION, amount);
-        PotionMeta meta = (PotionMeta) item.getItemMeta();
-        meta.setBasePotionType(type);
-        item.setItemMeta(meta);
-        return item;
-    }
-
-    private ItemStack pharaohPiece() {
-        Material[] mats = {Material.GOLDEN_HELMET, Material.GOLDEN_CHESTPLATE, Material.GOLDEN_LEGGINGS, Material.GOLDEN_BOOTS};
-        Material m = mats[random.nextInt(mats.length)];
-        ItemStack item = new ItemStack(m);
-        ItemMeta meta = item.getItemMeta();
-        meta.addEnchant(Enchantment.PROTECTION, 10, true);
-        meta.addEnchant(Enchantment.UNBREAKING, 10, true);
-        meta.addEnchant(Enchantment.THORNS, 5, true);
-        meta.addEnchant(Enchantment.MENDING, 1, true);
-        meta.setDisplayName(ChatColor.GOLD + "Наряд Фараона");
-        List<String> lore = new ArrayList<>();
-        lore.add(ChatColor.GRAY + "Когда-то это было одеянием самого Фараона Египта");
-        meta.setLore(lore);
-        if (meta instanceof ArmorMeta am) {
-            am.setTrim(new ArmorTrim(TrimMaterial.GOLD, TrimPattern.SNOUT));
-        }
-        item.setItemMeta(meta);
-        return item;
-    }
-
-    private ItemStack servantPiece() {
-        Material[] mats = {Material.IRON_HELMET, Material.IRON_CHESTPLATE, Material.IRON_LEGGINGS, Material.IRON_BOOTS};
-        Material m = mats[random.nextInt(mats.length)];
-        ItemStack item = new ItemStack(m);
-        ItemMeta meta = item.getItemMeta();
-        meta.addEnchant(Enchantment.PROTECTION, 8, true);
-        meta.addEnchant(Enchantment.UNBREAKING, 8, true);
-        meta.addEnchant(Enchantment.THORNS, 3, true);
-        meta.addEnchant(Enchantment.MENDING, 1, true);
-        if (m == Material.IRON_HELMET) {
-            meta.addEnchant(Enchantment.RESPIRATION, 3, true);
-        }
-        if (m == Material.IRON_BOOTS) {
-            meta.addEnchant(Enchantment.FEATHER_FALLING, 8, true);
-        }
-        meta.setDisplayName(ChatColor.AQUA + "Одеяние слуги Фараона");
-        List<String> lore = new ArrayList<>();
-        lore.add(ChatColor.GRAY + "Когда-то это было одеянием самого слуги Фараона Египта который ныне погребен со своим господином");
-        meta.setLore(lore);
-        if (meta instanceof ArmorMeta am) {
-            am.setTrim(new ArmorTrim(TrimMaterial.GOLD, TrimPattern.SNOUT));
-        }
-        item.setItemMeta(meta);
-        return item;
-    }
-
-    // ---------------------------------------------------------------------
-    // Сундук и луч
-    // ---------------------------------------------------------------------
-
-    private void dropChest(Location loc, List<ItemStack> loot) {
-        World world = getWorld();
-        loc.getBlock().setType(Material.CHEST);
-        org.bukkit.block.BlockState state = world.getBlockAt(loc).getState();
-        if (state instanceof org.bukkit.block.Chest chest) {
-            for (ItemStack item : loot) {
-                chest.getBlockInventory().addItem(item);
-            }
-            chest.update();
-        }
-    }
-
-    private void startBeam(Location loc, boolean golden) {
-        final Particle particle = golden ? Particle.WAX_ON : Particle.END_ROD;
-        final World world = getWorld();
-        final Location anchor = loc.clone().add(0.5, 0.0, 0.5);
-        final int[] counter = {0};
-        BukkitTask task = getServer().getScheduler().runTaskTimer(this, () -> {
-            counter[0]++;
-            if (counter[0] > 600) return;
-            for (double y = 0; y < 30; y += 0.5) {
-                world.spawnParticle(particle, anchor.clone().add(0, y, 0), 2, 0, 0, 0, 0);
-            }
-        }, 0L, 20L);
-        getServer().getScheduler().runTaskLater(this, task::cancel, 12600L);
-    }
-
-    // ---------------------------------------------------------------------
-    // Скример между волнами
-    // ---------------------------------------------------------------------
-
-    private void jumpscare() {
-        Sound[] sounds = {
-            Sound.ENTITY_WARDEN_ROAR,
-            Sound.ENTITY_GHAST_SCREAM,
-            Sound.ENTITY_ELDER_GUARDIAN_CURSE,
-            Sound.ENTITY_WITHER_SPAWN
-        };
-        for (Player p : zonePlayers()) {
-            Sound s = sounds[random.nextInt(sounds.length)];
-            p.playSound(p.getLocation(), s, 1.0f, 0.5f);
-            p.addPotionEffect(new PotionEffect(PotionEffectType.DARKNESS, 60, 0, false, false));
-            p.getWorld().spawnParticle(Particle.SMOKE, p.getLocation().add(0, 1, 0), 60, 1, 1, 1, 0.05);
-            p.getWorld().spawnParticle(Particle.SOUL_FIRE_FLAME, p.getLocation().add(0, 1, 0), 30, 0.5, 1, 0.5, 0.02);
-            Location strike = p.getLocation().add(random.nextInt(5) - 2, 0, random.nextInt(5) - 2);
-            p.getWorld().strikeLightningEffect(strike);
-        }
-    }
-
-    // ---------------------------------------------------------------------
-    // Слушатели
-    // ---------------------------------------------------------------------
-
-    @EventHandler
-    public void onMobDeath(EntityDeathEvent event) {
-        LivingEntity entity = event.getEntity();
-        if (!isEventMob(entity)) return;
-
-        event.getDrops().clear();
-        event.setDroppedExp(0);
-
-        if (isBoss(entity)) {
-            waveActive = false;
-            bossAlive = false;
-            if (bossBar != null) bossBar.removeAll();
-            announceZone(ChatColor.GREEN + "Вы победили Фараона Египта...");
-            Location chestLoc = randomZoneLocation();
-            dropChest(chestLoc, bossLoot());
-            startBeam(chestLoc, true);
-            getServer().broadcastMessage(ChatColor.GOLD + "Фараон погиб...");
-
-            for (Player p : zonePlayers()) {
-                Location strike = p.getLocation().add(random.nextInt(4) - 2, 0, random.nextInt(4) - 2);
-                p.getWorld().strikeLightningEffect(strike);
-                p.playSound(p.getLocation(), Sound.ENTITY_WITHER_SPAWN, 1.0f, 0.6f);
-            }
-            getServer().getScheduler().runTaskLater(this, () -> endEvent(true), 100L);
-            return;
-        }
-
-        int chance = getConfig().getInt("consolation-chance", 5);
-        if (random.nextInt(100) < chance) {
-            ItemStack drop = randomEquipment(entity);
-            if (drop != null) {
-                entity.getWorld().dropItemNaturally(entity.getLocation(), drop);
-            }
-        }
-    }
-
-    private ItemStack randomEquipment(LivingEntity entity) {
-        var eq = entity.getEquipment();
-        if (eq == null) return null;
-        List<ItemStack> options = new ArrayList<>();
-        if (eq.getHelmet() != null) options.add(eq.getHelmet());
-        if (eq.getChestplate() != null) options.add(eq.getChestplate());
-        if (eq.getLeggings() != null) options.add(eq.getLeggings());
-        if (eq.getBoots() != null) options.add(eq.getBoots());
-        ItemStack main = eq.getItemInMainHand();
-        if (main != null && main.getType() != Material.AIR) options.add(main);
-        ItemStack off = eq.getItemInOffHand();
-        if (off != null && off.getType() != Material.AIR && off.getType() != Material.TOTEM_OF_UNDYING) options.add(off);
-        if (options.isEmpty()) return null;
-        return options.get(random.nextInt(options.size())).clone();
-    }
-
-    @EventHandler
-    public void onPlayerDeath(PlayerDeathEvent event) {
-        if (!getConfig().getBoolean("boss-helmet-consumes-totem", true)) return;
-        Player player = event.getEntity();
-        ItemStack helmet = player.getInventory().getHelmet();
-        if (helmet == null || helmet.getType() != Material.GOLDEN_HELMET || !helmet.hasItemMeta()) return;
-        ItemMeta meta = helmet.getItemMeta();
-        if (meta.getDisplayName() == null || !meta.getDisplayName().contains("Наряд Фараона")) return;
-
-        event.setCancelled(true);
-        double max = 20.0;
-        if (player.getAttribute(Attribute.MAX_HEALTH) != null) {
-            max = player.getAttribute(Attribute.MAX_HEALTH).getValue();
-        }
-        player.setHealth(Math.max(6.0, max * 0.5));
-        player.addPotionEffect(new PotionEffect(PotionEffectType.REGENERATION, 900, 1));
-        player.addPotionEffect(new PotionEffect(PotionEffectType.ABSORPTION, 2400, 2));
-        player.addPotionEffect(new PotionEffect(PotionEffectType.FIRE_RESISTANCE, 4800, 0));
-        player.playSound(player.getLocation(), Sound.ITEM_TOTEM_USE, 1.0f, 1.0f);
-        helmet.setAmount(helmet.getAmount() - 1);
-        player.sendMessage(ChatColor.GOLD + "Шлем Фараона спас вас от гибели!");
-    }
-
-    // ---------------------------------------------------------------------
-    // Утилиты
-    // ---------------------------------------------------------------------
-
-    private World getWorld() {
-        return Bukkit.getWorlds().get(0);
-    }
-
-    private int rnd(int min, int max) {
-        return min + random.nextInt(max - min + 1);
-    }
-
-    private boolean inZone(Location loc) {
-        double x = loc.getX();
-        double z = loc.getZ();
-        return x >= Math.min(x1, x2) && x <= Math.max(x1, x2)
-                && z >= Math.min(z1, z2) && z <= Math.max(z1, z2);
-    }
-
-    private List<Player> zonePlayers() {
+    private List<Player> playersInZone() {
         List<Player> list = new ArrayList<>();
-        for (Player p : Bukkit.getOnlinePlayers()) {
-            if (inZone(p.getLocation())) list.add(p);
-        }
+        for (Player p : Bukkit.getOnlinePlayers()) if (inZone(p.getLocation())) list.add(p);
         return list;
     }
 
-    private void announceZone(String message) {
-        for (Player p : zonePlayers()) {
-            p.sendMessage(message);
-        }
+    private Location zoneCenter() {
+        return new Location(zoneWorld(), (minX() + maxX()) / 2.0 + 0.5, 70.0, (minZ() + maxZ()) / 2.0 + 0.5);
     }
 
     private Location randomZoneLocation() {
-        World world = getWorld();
-        double x = Math.min(x1, x2) + random.nextDouble() * Math.abs(x2 - x1);
-        double z = Math.min(z1, z2) + random.nextDouble() * Math.abs(z2 - z1);
-        return new Location(world, x, world.getHighestBlockYAt((int) x, (int) z) + 1, z);
+        World w = zoneWorld();
+        for (int i = 0; i < 30; i++) {
+            int x = minX() + random.nextInt(maxX() - minX() + 1);
+            int z = minZ() + random.nextInt(maxZ() - minZ() + 1);
+            int y = w.getHighestBlockYAt(x, z);
+            if (y > 60) return new Location(w, x + 0.5, y + 1, z + 0.5);
+        }
+        return zoneCenter();
     }
 
-    private Location pickSpawnLocation() {
-        World world = getWorld();
-        List<Player> players = zonePlayers();
-        if (!players.isEmpty()) {
-            Player anchor = players.get(random.nextInt(players.size()));
-            Location base = anchor.getLocation();
-            double x = base.getX() + random.nextInt(13) - 6;
-            double z = base.getZ() + random.nextInt(13) - 6;
-            if (inZone(new Location(world, x, 0, z))) {
-                return new Location(world, x, world.getHighestBlockYAt((int) x, (int) z) + 1, z);
+    // ==================== СТАРТ / ЗАВЕРШЕНИЕ ИВЕНТА ====================
+
+    private void startEvent() {
+        eventActive = true;
+        currentWave = 1;
+        eventStartMillis = System.currentTimeMillis();
+        waveMobs.clear();
+        broadcastZone(msg("wave-1-start"));
+        spawnWaveMobs(1);
+
+        // Контроллер: каждые 5 секунд проверяем зачистку и границы волны
+        waveChecker = Bukkit.getScheduler().runTaskTimer(this, () -> {
+            if (!eventActive) return;
+            if (bossBar != null) updateBossBar();
+            long elapsedMin = (System.currentTimeMillis() - eventStartMillis) / 60000L;
+            int dueWave = (int) (elapsedMin / 10) + 1;
+            if (dueWave <= currentWave) return;
+
+            if (!aliveMobs().isEmpty()) { failEvent(); return; }
+
+            completeWave(currentWave);
+            if (currentWave < 6) {
+                currentWave = dueWave;
+                broadcastZone(msg("wave-" + currentWave + "-start"));
+                if (currentWave == 6) spawnBoss(); else spawnWaveMobs(currentWave);
             }
+        }, 100L, 100L);
+    }
+
+    private void updateBossBar() {
+        waveMobs.removeIf(e -> !e.isValid() || e.isDead());
+        for (LivingEntity e : waveMobs) {
+            if (e.hasMetadata(META_BOSS)) {
+                double max = e.getAttribute(Attribute.MAX_HEALTH).getValue();
+                bossBar.setProgress(Math.max(0.0, Math.min(1.0, e.getHealth() / max)));
+            }
+        }
+    }
+
+    private List<LivingEntity> aliveMobs() {
+        waveMobs.removeIf(e -> !e.isValid() || e.isDead());
+        return waveMobs;
+    }
+
+    private void failEvent() {
+        stopTasks();
+        broadcastZone(msg("fail-message")); // "Фараон не пробудится.."
+        for (Player p : playersInZone()) p.getWorld().strikeLightning(p.getLocation());
+        if (bossBar != null) { bossBar.removeAll(); bossBar = null; }
+        cleanup();
+    }
+
+    private void bossDefeated() {
+        stopTasks();
+        if (bossBar != null) { bossBar.removeAll(); bossBar = null; }
+        Bukkit.broadcastMessage(msg("victory-server")); // "Фараон погиб..." — на весь сервер
+        Location chestLoc = randomZoneLocation();
+        spawnChest(chestLoc, true);
+        spawnBeam(chestLoc, Particle.DUST, new Particle.DustOptions(Color.ORANGE, 1.2f));
+        for (Player p : playersInZone()) {
+            for (int i = 0; i < 3; i++) {
+                p.getWorld().strikeLightning(p.getLocation().clone().add(random.nextInt(6) - 3, 0, random.nextInt(6) - 3));
+            }
+            p.playSound(p.getLocation(), Sound.ENTITY_WITHER_DEATH, 2.0f, 0.5f);
+            p.playSound(p.getLocation(), Sound.ENTITY_GHAST_SCREAM, 2.0f, 0.7f);
+        }
+        cleanup();
+    }
+
+    private void cleanup() {
+        eventActive = false;
+        currentWave = 0;
+        waveMobs.clear();
+    }
+
+    private void stopTasks() {
+        if (waveChecker != null) { waveChecker.cancel(); waveChecker = null; }
+        if (cloudTask != null) { cloudTask.cancel(); cloudTask = null; }
+        if (reinforcementTask != null) { reinforcementTask.cancel(); reinforcementTask = null; }
+        if (beamTask != null) { beamTask.cancel(); beamTask = null; }
+    }
+
+    private String msg(String key) { return getConfig().getString("messages." + key, key); }
+    private void broadcastZone(String text) { for (Player p : playersInZone()) p.sendMessage(text); }
+
+    // ==================== ВОЛНЫ ====================
+
+    private void completeWave(int wave) {
+        broadcastZone(msg("wave-" + wave + "-done")); // "N волна пройдена..."
+        Location chestLoc = randomZoneLocation();
+        spawnChest(chestLoc, false);
+        spawnBeam(chestLoc, Particle.DUST, new Particle.DustOptions(Color.WHITE, 0.8f));
+        if (wave <= 5) jumpscare();
+    }
+
+    private void spawnWaveMobs(int wave) {
+        List<Player> targets = playersInZone();
+        int count = switch (wave) { case 1 -> 4; case 2 -> 8; case 3 -> 12; case 4 -> 24; case 5 -> 4; default -> 4; };
+        for (int i = 0; i < count; i++) {
+            Zombie z = (Zombie) zoneWorld().spawn(spawnLocationAround(targets), Zombie.class);
+            if (wave == 5) applyScale(z, 2.0);
+            equipZombie(z, wave);
+            tagMob(z, wave, false);
+            waveMobs.add(z);
+        }
+        if (wave == 5) {
+            Evoker evoker = (Evoker) zoneWorld().spawn(spawnLocationAround(targets), Evoker.class);
+            tagMob(evoker, wave, false);
+            waveMobs.add(evoker);
+        }
+    }
+
+    private void tagMob(LivingEntity e, int wave, boolean boss) {
+        e.setMetadata(META_MOB, new FixedMetadataValue(this, wave));
+        if (boss) e.setMetadata(META_BOSS, new FixedMetadataValue(this, true));
+    }
+
+    private Location spawnLocationAround(List<Player> targets) {
+        if (!targets.isEmpty()) {
+            Player anchor = targets.get(random.nextInt(targets.size()));
+            return anchor.getLocation().clone().add(random.nextInt(15) - 7, 0, random.nextInt(15) - 7);
         }
         return randomZoneLocation();
     }
 
-    private void tag(LivingEntity entity, boolean isBoss) {
-        entity.getPersistentDataContainer().set(mobKey, PersistentDataType.BYTE, (byte) 1);
-        if (isBoss) {
-            entity.getPersistentDataContainer().set(bossKey, PersistentDataType.BYTE, (byte) 1);
+    private void equipZombie(Zombie z, int wave) {
+        EntityEquipment eq = z.getEquipment();
+        Enchantment prot = Enchantment.PROTECTION, unb = Enchantment.UNBREAKING, th = Enchantment.THORNS;
+
+        switch (wave) {
+            case 1 -> {
+                eq.setHelmet(item(Material.COPPER_HELMET));
+                eq.setChestplate(item(Material.COPPER_CHESTPLATE));
+                eq.setLeggings(item(Material.COPPER_LEGGINGS));
+                eq.setBoots(item(Material.COPPER_BOOTS));
+                eq.setItemInMainHand(item(random.nextBoolean() ? Material.COPPER_AXE : Material.COPPER_SWORD));
+            }
+            case 2 -> {
+                eq.setHelmet(item(Material.GOLDEN_HELMET));
+                eq.setChestplate(ench(item(Material.COPPER_CHESTPLATE), prot, 3));
+                eq.setLeggings(ench(item(Material.COPPER_LEGGINGS), prot, 3));
+                eq.setBoots(ench(item(Material.COPPER_BOOTS), prot, 3));
+                eq.setItemInMainHand(ench(item(random.nextBoolean() ? Material.COPPER_AXE : Material.COPPER_SWORD), Enchantment.SHARPNESS, 3));
+            }
+            case 3 -> {
+                eq.setHelmet(ench(item(Material.GOLDEN_HELMET), prot, 3));
+                eq.setChestplate(ench(item(Material.GOLDEN_CHESTPLATE), prot, 3));
+                eq.setLeggings(ench(item(Material.GOLDEN_LEGGINGS), prot, 3));
+                eq.setBoots(ench(item(Material.GOLDEN_BOOTS), prot, 3));
+                eq.setItemInMainHand(ench(item(random.nextBoolean() ? Material.COPPER_AXE : Material.COPPER_SWORD), Enchantment.SHARPNESS, 4));
+            }
+            case 4 -> {
+                eq.setHelmet(ench(item(Material.GOLDEN_HELMET), prot, 4));
+                eq.setChestplate(ench(item(Material.GOLDEN_CHESTPLATE), prot, 4));
+                eq.setLeggings(ench(item(Material.GOLDEN_LEGGINGS), prot, 4));
+                eq.setBoots(ench(item(Material.GOLDEN_BOOTS), prot, 4));
+                eq.setItemInMainHand(ench(item(random.nextBoolean() ? Material.GOLDEN_AXE : Material.GOLDEN_SWORD), Enchantment.SHARPNESS, 5));
+            }
+            default -> {
+                eq.setHelmet(ench(item(Material.GOLDEN_HELMET), prot, 10, unb, 10));
+                eq.setChestplate(ench(item(Material.GOLDEN_CHESTPLATE), prot, 10, unb, 10, th, 5));
+                eq.setLeggings(ench(item(Material.GOLDEN_LEGGINGS), prot, 10, unb, 10));
+                eq.setBoots(ench(item(Material.GOLDEN_BOOTS), prot, 10, unb, 10));
+                eq.setItemInMainHand(ench(item(Material.GOLDEN_AXE), Enchantment.SHARPNESS, 5, unb, 10));
+                ItemStack shield = item(Material.SHIELD);
+                ench(shield, unb, 10);
+                eq.setItemInOffHand(shield);
+            }
         }
     }
 
-    private boolean isEventMob(org.bukkit.entity.Entity entity) {
-        return entity.getPersistentDataContainer().has(mobKey, PersistentDataType.BYTE);
+    // ==================== БОСС ====================
+
+    private void spawnBoss() {
+        Location loc = spawnLocationAround(playersInZone());
+        Zombie boss = (Zombie) zoneWorld().spawn(loc, Zombie.class, spawned -> {
+            applyScale(spawned, 3.0);
+            double hp = getConfig().getDouble("boss-health", 300.0);
+            spawned.getAttribute(Attribute.MAX_HEALTH).setBaseValue(hp);
+            spawned.setHealth(hp);
+            try { spawned.getAttribute(Attribute.MOVEMENT_SPEED).setBaseValue(0.4); } catch (Exception ignored) {}
+            spawned.setCustomNameVisible(true);
+            spawned.setCustomName("Фараон Египта");
+            spawned.setRemoveWhenFarAway(false);
+
+            EntityEquipment eq = spawned.getEquipment();
+            eq.setHelmet(pharaohPiece(Material.GOLDEN_HELMET));
+            eq.setChestplate(pharaohPiece(Material.GOLDEN_CHESTPLATE));
+            eq.setLeggings(pharaohPiece(Material.GOLDEN_LEGGINGS));
+            eq.setBoots(pharaohPiece(Material.GOLDEN_BOOTS));
+            ItemStack hoe = item(Material.GOLDEN_HOE);
+            ench(hoe, Enchantment.SHARPNESS, 7, Enchantment.UNBREAKING, 10, Enchantment.KNOCKBACK, 10);
+            eq.setItemInMainHand(hoe);
+            eq.setItemInOffHand(item(Material.TOTEM_OF_UNDYING));
+        });
+
+        bossBar = Bukkit.createBossBar("Фараон Египта", BarColor.RED, BarStyle.SEGMENTED_10);
+        for (Player p : playersInZone()) bossBar.addPlayer(p);
+        tagMob(boss, 6, true);
+        waveMobs.add(boss);
+
+        // Негативные зелья падают на игроков раз в 10 секунд — как во дворце испытания
+        cloudTask = Bukkit.getScheduler().runTaskTimer(this, () -> {
+            List<Player> targets = playersInZone();
+            if (targets.isEmpty() || !boss.isValid()) return;
+            Player victim = targets.get(random.nextInt(targets.size()));
+            zoneWorld().spawn(victim.getLocation().clone().add(0, 10, 0), ThrownPotion.class, potion -> {
+                ItemStack stack = new ItemStack(Material.SPLASH_POTION);
+                PotionMeta meta = (PotionMeta) stack.getItemMeta();
+                PotionType[] bad = { PotionType.STRONG_POISON, PotionType.STRONG_SLOWNESS, PotionType.STRONG_WITHER, PotionType.HARMING };
+                meta.setBasePotionType(bad[random.nextInt(bad.length)]);
+                stack.setItemMeta(meta);
+                potion.setItem(stack);
+            });
+        }, 200L, 200L);
+
+        // Подкрепления раз в 30 секунд — 4 кадавра из пятой волны
+        reinforcementTask = Bukkit.getScheduler().runTaskTimer(this, () -> {
+            if (!boss.isValid()) return;
+            for (int i = 0; i < 4; i++) {
+                Zombie z = (Zombie) zoneWorld().spawn(boss.getLocation().clone().add(random.nextInt(8) - 4, 0, random.nextInt(8) - 4), Zombie.class);
+                applyScale(z, 2.0);
+                equipZombie(z, 5);
+                tagMob(z, 5, false);
+                waveMobs.add(z);
+            }
+        }, 600L, 600L);
     }
 
-    private boolean isBoss(org.bukkit.entity.Entity entity) {
-        return entity.getPersistentDataContainer().has(bossKey, PersistentDataType.BYTE);
+    private void applyScale(LivingEntity e, double scale) {
+        try {
+            if (e.getAttribute(Attribute.SCALE) != null) e.getAttribute(Attribute.SCALE).setBaseValue(scale);
+        } catch (Exception ignored) {}
     }
 
-    private ItemStack plain(Material m) {
-        return new ItemStack(m);
+    // ==================== СУНДУКИ И ЛУТ ====================
+
+    private void spawnChest(Location loc, boolean golden) {
+        loc.getBlock().setType(Material.CHEST);
+        Chest chest = (Chest) loc.getBlock().getState();
+        fillChest(chest.getBlockInventory(), golden);
+        chest.update();
     }
 
-    private ItemStack ench(Material m, Enchantment e1, int l1, Enchantment... rest) {
-        ItemStack item = new ItemStack(m);
-        ItemMeta meta = item.getItemMeta();
-        meta.addEnchant(e1, l1, true);
-        for (int i = 0; i + 1 < rest.length; i += 2) {
-            meta.addEnchant(rest[i], rest[i + 1], true);
+    private void fillChest(org.bukkit.inventory.Inventory inv, boolean golden) {
+        int wave = golden ? 6 : currentWave;
+        switch (wave) {
+            case 1, 2 -> {
+                put(inv, new ItemStack(Material.BREAD, 10 + random.nextInt(55)));
+                putPotions(inv, PotionType.STRONG_HEALING, 1, 6);
+                putPotions(inv, PotionType.STRONG_HARMING, 1, 4);
+            }
+            case 3 -> {
+                put(inv, new ItemStack(Material.BREAD, 10 + random.nextInt(55)));
+                putPotions(inv, PotionType.STRONG_HEALING, 1, 24);
+                putPotions(inv, PotionType.STRONG_HARMING, 4, 12);
+                put(inv, new ItemStack(Material.ENCHANTED_GOLDEN_APPLE, 4 + random.nextInt(21)));
+            }
+            case 4 -> {
+                putPotions(inv, PotionType.STRONG_HEALING, 1, 24);
+                putPotions(inv, PotionType.STRONG_HARMING, 4, 12);
+                put(inv, new ItemStack(Material.ENCHANTED_GOLDEN_APPLE, 8 + random.nextInt(41)));
+                put(inv, new ItemStack(Material.DIAMOND, 12 + random.nextInt(53)));
+            }
+            case 5 -> {
+                put(inv, new ItemStack(Material.ENCHANTED_GOLDEN_APPLE, 12 + random.nextInt(53)));
+                put(inv, new ItemStack(Material.DIAMOND, 12 + random.nextInt(53)));
+                put(inv, new ItemStack(Material.TOTEM_OF_UNDYING, 1 + random.nextInt(3)));
+                put(inv, new ItemStack(Material.GOLD_BLOCK, 4 + random.nextInt(5)));
+            }
+            default -> { // финальный сундук с золотым лучом
+                put(inv, new ItemStack(Material.DIAMOND, 24 + random.nextInt(41)));
+                put(inv, new ItemStack(Material.TOTEM_OF_UNDYING, 2 + random.nextInt(3)));
+                put(inv, new ItemStack(Material.GOLD_BLOCK, 12 + random.nextInt(15)));
+                put(inv, new ItemStack(Material.DIAMOND_BLOCK, 1 + random.nextInt(3)));
+                // Сет слуги Фараона — базовая награда финала: 75% шанс, от 1 до всех 4 предметов
+                if (random.nextInt(100) < 75) {
+                    List<Material> servant = new ArrayList<>(Arrays.asList(
+                            Material.IRON_HELMET, Material.IRON_CHESTPLATE, Material.IRON_LEGGINGS, Material.IRON_BOOTS));
+                    Collections.shuffle(servant, random);
+                    int pieces = 1 + random.nextInt(4);
+                    for (int i = 0; i < pieces; i++) put(inv, servantPiece(servant.get(i)));
+                }
+                // Наряд Фараона: 30% шанс на один предмет
+                if (random.nextInt(100) < 30) {
+                    List<Material> pharaoh = Arrays.asList(
+                            Material.GOLDEN_HELMET, Material.GOLDEN_CHESTPLATE, Material.GOLDEN_LEGGINGS, Material.GOLDEN_BOOTS);
+                    put(inv, pharaohPiece(pharaoh.get(random.nextInt(pharaoh.size()))));
+                }
+            }
         }
-        item.setItemMeta(meta);
-        return item;
+        // Волны 1-5: общий шанс 1% на один предмет золота Фараона
+        if (wave < 6 && random.nextInt(100) < 1) {
+            List<Material> pharaoh = Arrays.asList(
+                    Material.GOLDEN_HELMET, Material.GOLDEN_CHESTPLATE, Material.GOLDEN_LEGGINGS, Material.GOLDEN_BOOTS);
+            put(inv, pharaohPiece(pharaoh.get(random.nextInt(pharaoh.size()))));
+        }
     }
 
-    // ---------------------------------------------------------------------
-    // Команды
-    // ---------------------------------------------------------------------
+    private void put(org.bukkit.inventory.Inventory inv, ItemStack stack) {
+        HashMap<Integer, ItemStack> left = inv.addItem(stack);
+        if (!left.isEmpty()) zoneWorld().dropItemNaturally(zoneCenter(), left.values().iterator().next());
+    }
 
-    @Override
-    public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
-        if (args.length == 0) {
-            sender.sendMessage(ChatColor.GOLD + "Фараон: /pharaoh start | stop | status");
-            return true;
+    private void putPotions(org.bukkit.inventory.Inventory inv, PotionType type, int min, int max) {
+        int amount = min + random.nextInt(max - min + 1);
+        while (amount > 0) {
+            int stackSize = Math.min(amount, 16);
+            ItemStack potion = new ItemStack(Material.SPLASH_POTION, stackSize);
+            PotionMeta meta = (PotionMeta) potion.getItemMeta();
+            meta.setBasePotionType(type);
+            potion.setItemMeta(meta);
+            put(inv, potion);
+            amount -= stackSize;
         }
-        if (args[0].equalsIgnoreCase("start") && !eventActive) {
-            startEvent();
-            sender.sendMessage(ChatColor.GREEN + "Ивент запущен вручную.");
-        } else if (args[0].equalsIgnoreCase("stop") && eventActive) {
-            endEvent(false);
-            sender.sendMessage(ChatColor.RED + "Ивент остановлен.");
-        } else if (args[0].equalsIgnoreCase("status")) {
-            sender.sendMessage(ChatColor.YELLOW + "Ивент активен: " + eventActive + ", волна: " + currentWave);
+    }
+
+    // ==================== СЕТЫ ====================
+
+    private ItemStack pharaohPiece(Material mat) {
+        ItemStack stack = item(mat);
+        ItemMeta meta = stack.getItemMeta();
+        meta.displayName(Component.text("Наряд Фараона", NamedTextColor.GOLD).decoration(TextDecoration.ITALIC, false));
+        meta.lore(List.of(Component.text("Когда-то это было одеянием самого Фараона Египта", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false)));
+        meta.setTrim(new ArmorTrim(TrimMaterial.GOLD, TrimPattern.SNOUT));
+        if (mat == Material.GOLDEN_HELMET) {
+            // Шлем Фараона работает как тотем бессмертия
+            meta.getPersistentDataContainer().set(totemHelmetKey, PersistentDataType.BYTE, (byte) 1);
+            ench(stack, Enchantment.RESPIRATION, 5);
         }
-        return true;
+        if (mat == Material.GOLDEN_BOOTS) ench(stack, Enchantment.FEATHER_FALLING, 10);
+        stack.setItemMeta(meta);
+        ench(stack, Enchantment.PROTECTION, 10, Enchantment.UNBREAKING, 10, Enchantment.THORNS, 5, Enchantment.MENDING, 1);
+        return stack;
+    }
+
+    private ItemStack servantPiece(Material mat) {
+        ItemStack stack = item(mat);
+        ItemMeta meta = stack.getItemMeta();
+        meta.displayName(Component.text("Одеяние слуги Фараона", NamedTextColor.YELLOW).decoration(TextDecoration.ITALIC, false));
+        meta.lore(List.of(Component.text("Когда-то это было одеянием самого слуги Фараона Египта который ныне погребен со своим господином", NamedTextColor.GRAY).decoration(TextDecoration.ITALIC, false)));
+        meta.setTrim(new ArmorTrim(TrimMaterial.GOLD, TrimPattern.SNOUT));
+        stack.setItemMeta(meta);
+        ench(stack, Enchantment.PROTECTION, 8, Enchantment.UNBREAKING, 8, Enchantment.THORNS, 3, Enchantment.MENDING, 1);
+        if (mat == Material.IRON_HELMET) ench(stack, Enchantment.RESPIRATION, 3);
+        if (mat == Material.IRON_BOOTS) ench(stack, Enchantment.FEATHER_FALLING, 8);
+        return stack;
+    }
+
+    // ==================== ДОБЫЧА С МОБОВ И ТОТЕМ-ШЛЕМ ====================
+
+    @EventHandler
+    public void onMobDeath(EntityDeathEvent event) {
+        LivingEntity dead = event.getEntity();
+        if (!dead.hasMetadata(META_MOB)) return;
+
+        if (dead.hasMetadata(META_BOSS)) {
+            event.getDrops().clear(); // весь лут босса лежит в сундуке с золотым лучом
+            bossDefeated();
+            return;
+        }
+
+        // Утешительный приз: шанс выбить один предмет из экипировки моба
+        event.getDrops().clear();
+        if (random.nextInt(100) < getConfig().getInt("consolation-chance", 5)) {
+            EntityEquipment eq = dead.getEquipment();
+            List<ItemStack> worn = new ArrayList<>();
+            if (eq != null) {
+                for (ItemStack piece : new ItemStack[]{ eq.getHelmet(), eq.getChestplate(), eq.getLeggings(), eq.getBoots(), eq.getItemInMainHand() }) {
+                    if (piece != null && !piece.getType().isAir()) worn.add(piece);
+                }
+            }
+            if (!worn.isEmpty()) event.getDrops().add(worn.get(random.nextInt(worn.size())).clone());
+        }
+        waveMobs.remove(dead);
+    }
+
+    @EventHandler
+    public void onLethalDamage(EntityDamageEvent event) {
+        if (!(event.getEntity() instanceof Player player)) return;
+        if (!getConfig().getBoolean("totem-helmet-enabled", true)) return;
+        if (!eventActive) return;
+
+        ItemStack helmet = player.getInventory().getHelmet();
+        if (helmet == null || !helmet.hasItemMeta()) return;
+        Byte tag = helmet.getItemMeta().getPersistentDataContainer().get(totemHelmetKey, PersistentDataType.BYTE);
+        if (tag == null || tag != (byte) 1) return;
+
+        if (player.getHealth() - event.getFinalDamage() > 0) return; // смерть не грозит
+
+        event.setCancelled(true);
+        player.setHealth(10.0);
+        player.setGameMode(GameMode.SURVIVAL);
+        player.addPotionEffect(new PotionEffect(PotionEffectType.REGENERATION, 900, 1));
+        player.addPotionEffect(new PotionEffect(PotionEffectType.ABSORPTION, 100, 1));
+        player.addPotionEffect(new PotionEffect(PotionEffectType.FIRE_RESISTANCE, 900, 0));
+        player.playSound(player.getLocation(), Sound.ITEM_TOTEM_USE, 1.0f, 1.0f);
+        player.getWorld().spawnParticle(Particle.TOTEM_OF_UNDYING, player.getLocation(), 40, 0.5, 1, 0.5, 0.1);
+        if (getConfig().getBoolean("boss-helmet-consumes-totem", true)) {
+            player.getInventory().setHelmet(null); // шлем расходуется при спасении
+        }
+    }
+
+    // ==================== СКРИМЕР МЕЖДУ ВОЛНАМИ ====================
+
+    private void jumpscare() {
+        if (!getConfig().getBoolean("jumpscare-enabled", true)) return;
+        for (Player p : playersInZone()) {
+            Sound[] screams = {
+                    Sound.ENTITY_WARDEN_ROAR,
+                    Sound.ENTITY_GHAST_SCREAM,
+                    Sound.ENTITY_ELDER_GUARDIAN_CURSE,
+                    Sound.ENTITY_WITHER_SPAWN
+            };
+            p.playSound(p.getLocation(), screams[random.nextInt(screams.length)], 3.0f, 0.6f + random.nextFloat() * 0.3f);
+            // Темнота на 3 секунды + дым и огненные частицы вокруг игрока
+            p.addPotionEffect(new PotionEffect(PotionEffectType.DARKNESS, 60, 0));
+            Location base = p.getLocation();
+            p.getWorld().spawnParticle(Particle.LARGE_SMOKE, base, 60, 1.5, 1.5, 1.5, 0.05);
+            p.getWorld().spawnParticle(Particle.SOUL_FIRE_FLAME, base.clone().add(0, 2, 0), 30, 0.5, 1, 0.5, 0.02);
+            // Резкая визуальная молния рядом — без урона
+            p.getWorld().strikeLightningEffect(base.clone().add(random.nextInt(6) - 3, 0, random.nextInt(6) - 3));
+        }
+    }
+
+    // ==================== ЛУЧ НАД СУНДУКОМ ====================
+
+    private void spawnBeam(Location loc, Particle particle, Particle.DustOptions dust) {
+        if (beamTask != null) beamTask.cancel();
+        long end = System.currentTimeMillis() + 10 * 60 * 1000L;
+        beamTask = new BukkitRunnable() {
+            @Override
+            public void run() {
+                if (System.currentTimeMillis() > end) { cancel(); beamTask = null; return; }
+                for (int i = 0; i < 20; i++) {
+                    if (particle == Particle.DUST) {
+                        loc.getWorld().spawnParticle(Particle.DUST, loc.clone().add(0.5, i, 0.5), 4, 0.1, 0.1, 0.1, dust);
+                    } else {
+                        loc.getWorld().spawnParticle(particle, loc.clone().add(0.5, i, 0.5), 4, 0.1, 0.1, 0.1, 0.01);
+                    }
+                }
+            }
+        }.runTaskTimer(this, 0L, 20L);
+    }
+
+    // ==================== УТИЛИТЫ ====================
+
+    private ItemStack item(Material mat) { return new ItemStack(mat); }
+
+    private ItemStack ench(ItemStack stack, Object... pairs) {
+        ItemMeta meta = stack.getItemMeta();
+        for (int i = 0; i + 1 < pairs.length; i += 2) {
+            meta.addEnchant((Enchantment) pairs[i], (Integer) pairs[i + 1], true);
+        }
+        stack.setItemMeta(meta);
+        return stack;
     }
 }
