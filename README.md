@@ -74,3 +74,4 @@
 
 Все релизы: [Releases](https://github.com/44hemuz4/PharaohAscension/releases)
 
+  # Создано для T.U.O.S - https://discord.gg/universeofsweetness
