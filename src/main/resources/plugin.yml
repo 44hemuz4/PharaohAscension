@@ -1,16 +1,14 @@
 name: PharaohAscension
 version: 1.0.0
 main: com.earth24k.pharaoh.PharaohPlugin
-api-version: '1.21'
-description: Ивент-плагин Восхождение Фараона для сервера Earth24kDappledForests
+api-version: '26.3'
 author: 44hemuz4
-
+description: Плагин-ивент Восхождение Фараона
 commands:
   pharaoh:
     description: Управление ивентом Восхождение Фараона
-    usage: /pharaoh <start|stop>
-
+    usage: /pharaoh <start|stop|status|next>
 permissions:
   pharaoh.admin:
-    description: Управление ивентом (старт/стоп)
+    description: Управление ивентом
     default: op
